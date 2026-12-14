@@ -7550,7 +7550,7 @@ static void holds(tn_t *tn, lv_obj_t *made, const cJSON *node)
  * saturation] for a hue, a number of kelvin for a warmth. */
 typedef struct {
     tn_t *tn;
-    lv_obj_t *root, *knob;
+    lv_obj_t *root, *knob, *wheel;
     bool warmth, held;
     double value, min, max;
     int saturation;
@@ -7571,8 +7571,81 @@ static double hue_part(const hue_t *h)
     return span > 0 ? (h->value - h->min) / span : 0;
 }
 
+/* Angle increases counterclockwise from red at the right. Use the same
+ * conversion for the disc and the finger, including the white centre. */
+static void wheel_hs(float x, float y, float radius, int *hue, int *sat)
+{
+    /* Even-sided wheels have their centre between four pixels. */
+    *sat = x*x + y*y <= .5f ? 0 : (int)roundf(fminf(100, 100 * sqrtf(x*x + y*y) / radius));
+    *hue = *sat ? ((int)roundf(atan2f(-y, x) * 57.2957795f) + 360) % 360 : 0;
+}
+
+static void wheel_gone(lv_event_t *e) { lv_draw_buf_destroy(lv_event_get_user_data(e)); }
+
+/* Paint once. Transparent corners work over any card. Bound the cost to
+ * 144 KiB and try smaller textures if memory is short. */
+static lv_obj_t *wheel_image(lv_obj_t *root, int32_t side)
+{
+    side = LV_CLAMP(32, side, 192);
+    lv_draw_buf_t *buf;
+    while (!(buf = lv_draw_buf_create(side, side, LV_COLOR_FORMAT_ARGB8888, 0))) {
+        side /= 2;
+        if (side < 24) return NULL;
+    }
+    const float r = (side - 1) * .5f;
+    for (int32_t y = 0; y < side; y++) {
+        lv_color32_t *row = (lv_color32_t *)(buf->data + y * buf->header.stride);
+        for (int32_t x = 0; x < side; x++) {
+            const float dx = x - r, dy = y - r;
+            if (dx*dx + dy*dy > r*r) { row[x] = (lv_color32_t){0}; continue; }
+            int hue, sat;
+            wheel_hs(dx, dy, r, &hue, &sat);
+            const float edge = fminf(1, (r*r - dx*dx - dy*dy) / (2*r));
+            row[x] = lv_color_to_32(lv_color_hsv_to_rgb((uint16_t)hue, (uint8_t)sat, 100), (lv_opa_t)(edge * 255));
+        }
+    }
+    lv_obj_t *img = lv_image_create(root);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_image_set_src(img, buf);
+    lv_obj_center(img);
+    lv_obj_add_event_cb(img, wheel_gone, LV_EVENT_DELETE, buf);
+    return img;
+}
+
+/* A rectangular placement takes the largest inscribed circle. A swipe
+ * beginning in a corner is still the page's gesture. */
+static float wheel_point(lv_obj_t *root, const lv_point_t *p, float *x, float *y)
+{
+    lv_area_t a;
+    lv_obj_get_content_coords(root, &a);
+    *x = p->x - (a.x1 + a.x2) * .5f;
+    *y = p->y - (a.y1 + a.y2) * .5f;
+    return (LV_MIN(lv_area_get_width(&a), lv_area_get_height(&a)) - 1) * .5f;
+}
+
+static void wheel_hit(lv_event_t *e)
+{
+    lv_hit_test_info_t *hit = lv_event_get_hit_test_info(e);
+    float x, y;
+    const float r = wheel_point(lv_event_get_target_obj(e), hit->point, &x, &y);
+    if (r <= 0 || x*x + y*y > r*r) hit->res = false;
+}
+
 static void hue_paint(hue_t *h)
 {
+    if (h->wheel) {
+        const int32_t w = lv_obj_get_content_width(h->root), height = lv_obj_get_content_height(h->root);
+        const int32_t side = LV_MIN(w, height);
+        if (side < 2) return;
+        const lv_draw_buf_t *buf = lv_image_get_src(h->wheel);
+        const uint32_t scale = (uint32_t)side * LV_SCALE_NONE / buf->header.w;
+        if ((uint32_t)lv_image_get_scale(h->wheel) != scale) lv_image_set_scale(h->wheel, scale);
+        const float a = (float)h->value * .01745329252f;
+        const float d = (side - 1) * .005f * h->saturation;
+        lv_obj_align(h->knob, LV_ALIGN_CENTER, (int32_t)roundf(d*cosf(a)), (int32_t)roundf(-d*sinf(a)));
+        lv_obj_set_style_bg_color(h->knob, lv_color_hsv_to_rgb((uint16_t)h->value, (uint8_t)h->saturation, 100), 0);
+        return;
+    }
     const int32_t room = lv_obj_get_content_width(h->root) - lv_obj_get_width(h->knob);
     lv_obj_set_x(h->knob, (int32_t)(hue_part(h) * (room > 0 ? room : 0)));
     lv_obj_set_style_bg_color(h->knob, hue_color(h, hue_part(h)), 0);
@@ -7596,14 +7669,25 @@ static void hue_draw(lv_event_t *e)
     }
 }
 
+static void hue_read(hue_t *h, const cJSON *value)
+{
+    if (h->held) return;
+    const cJSON *angle = cJSON_IsArray(value) ? cJSON_GetArrayItem(value, 0) : value;
+    if (!cJSON_IsNumber(angle)) return;
+    if (h->wheel) {
+        if (!cJSON_IsArray(value)) return;
+        const cJSON *sat = cJSON_GetArrayItem(value, 1);
+        if (!cJSON_IsNumber(sat)) return;
+        h->saturation = (int)round(fmin(100, fmax(0, sat->valuedouble)));
+        h->value = fmin(360, fmax(0, angle->valuedouble));
+    } else h->value = angle->valuedouble;
+    hue_paint(h);
+}
+
 static void hue_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
 {
     (void)tn; (void)first;
-    hue_t *h = b->state;
-    if (cJSON_IsArray(value)) value = cJSON_GetArrayItem(value, 0);   /* [hue, saturation], as Home Assistant has it */
-    if (h->held || !cJSON_IsNumber(value)) return;
-    h->value = value->valuedouble;
-    hue_paint(h);
+    hue_read(b->state, value);
 }
 
 static void hue_touch(lv_event_t *e)
@@ -7611,21 +7695,33 @@ static void hue_touch(lv_event_t *e)
     hue_t *h = lv_event_get_user_data(e);
     const lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_SIZE_CHANGED) { hue_paint(h); return; }
+    if (code == LV_EVENT_PRESS_LOST) {
+        h->held = false;
+        hue_read(h, tn_value(h->tn, h->key));
+        return;
+    }
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
     lv_point_t p;
     lv_indev_get_point(indev, &p);
-    lv_area_t a;
-    lv_obj_get_content_coords(h->root, &a);
-    const int32_t half = lv_obj_get_width(h->knob) / 2;
-    const int32_t room = lv_area_get_width(&a) - 2 * half;
-    double part = (double)(p.x - a.x1 - half) / (double)(room > 0 ? room : 1);
-    if (part < 0) part = 0;
-    if (part > 1) part = 1;
     h->held = code != LV_EVENT_RELEASED;
     /* Paper prints once, where the finger lifts; a lit glass follows it. */
     if (code == LV_EVENT_RELEASED || h->tn->theme.motion) {
-        h->value = round(h->min + part * (h->max - h->min));
+        if (h->wheel) {
+            float x, y;
+            const float r = wheel_point(h->root, &p, &x, &y);
+            if (r <= 0) return;
+            int hue;
+            wheel_hs(x, y, r, &hue, &h->saturation);
+            h->value = hue;
+        } else {
+            lv_area_t a;
+            lv_obj_get_content_coords(h->root, &a);
+            const int32_t half = lv_obj_get_width(h->knob) / 2;
+            const int32_t room = lv_area_get_width(&a) - 2 * half;
+            const double part = (double)(p.x - a.x1 - half) / (double)(room > 0 ? room : 1);
+            h->value = round(h->min + LV_CLAMP(0, part, 1) * (h->max - h->min));
+        }
         hue_paint(h);
     }
     if (code == LV_EVENT_RELEASED) {
@@ -7664,22 +7760,37 @@ static lv_obj_t *build_hue(tn_t *tn, lv_obj_t *parent, const cJSON *node)
     lv_obj_set_size(root, lv_pct(100), knob);
     lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(root, LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_CHAIN);
-    lv_obj_set_ext_click_area(root, tn_px(tn, 10));
+    if (strcmp(tn_str(node, "kind", ""), "wheel") == 0) {
+        const double w = tn_num(node, "w", 192), height = tn_num(node, "h", w);
+        const int32_t side = tn_px(tn, (int32_t)fmin(4096, fmax(1, fmin(w, height))));
+        lv_obj_set_size(root, side, side);
+        h->wheel = wheel_image(root, side);
+        if (!h->wheel) { lv_obj_delete(root); free(h); return NULL; }
+        h->value = 0;
+        h->saturation = 0;
+        lv_obj_add_flag(root, LV_OBJ_FLAG_OVERFLOW_VISIBLE | LV_OBJ_FLAG_ADV_HITTEST);
+        lv_obj_add_event_cb(root, extra_reach, LV_EVENT_REFR_EXT_DRAW_SIZE, (void *)(intptr_t)knob);
+        lv_obj_refresh_ext_draw_size(root);
+        lv_obj_add_event_cb(root, wheel_hit, LV_EVENT_HIT_TEST, NULL);
+        lv_obj_add_event_cb(root, hue_touch, LV_EVENT_PRESS_LOST, h);
+    } else {
+        lv_obj_set_ext_click_area(root, tn_px(tn, 10));
 
-    /* The strip is cut to its rounded ends by what holds it. */
-    lv_obj_t *ends = box(root);
-    lv_obj_set_size(ends, lv_pct(100), size);
-    lv_obj_align(ends, LV_ALIGN_LEFT_MID, 0, 0);
-    lv_obj_set_style_radius(ends, LV_RADIUS_CIRCLE, 0);
-    tn_round_cut(ends, true);
-    if (t->ink) {
-        lv_obj_set_style_border_width(ends, tn_px(tn, 2), 0);
-        lv_obj_set_style_border_color(ends, t->text, 0);
-        lv_obj_set_style_border_post(ends, true, 0);
+        /* The strip is cut to its rounded ends by what holds it. */
+        lv_obj_t *ends = box(root);
+        lv_obj_set_size(ends, lv_pct(100), size);
+        lv_obj_align(ends, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_style_radius(ends, LV_RADIUS_CIRCLE, 0);
+        tn_round_cut(ends, true);
+        if (t->ink) {
+            lv_obj_set_style_border_width(ends, tn_px(tn, 2), 0);
+            lv_obj_set_style_border_color(ends, t->text, 0);
+            lv_obj_set_style_border_post(ends, true, 0);
+        }
+        lv_obj_t *strip = box(ends);
+        lv_obj_set_size(strip, lv_pct(100), lv_pct(100));
+        lv_obj_add_event_cb(strip, hue_draw, LV_EVENT_DRAW_MAIN, h);
     }
-    lv_obj_t *strip = box(ends);
-    lv_obj_set_size(strip, lv_pct(100), lv_pct(100));
-    lv_obj_add_event_cb(strip, hue_draw, LV_EVENT_DRAW_MAIN, h);
 
     lv_obj_t *k = box(root);
     h->knob = k;
@@ -7697,7 +7808,7 @@ static lv_obj_t *build_hue(tn_t *tn, lv_obj_t *parent, const cJSON *node)
     lv_obj_add_event_cb(root, hue_touch, LV_EVENT_PRESSING, h);
     lv_obj_add_event_cb(root, hue_touch, LV_EVENT_RELEASED, h);
     lv_obj_add_event_cb(root, hue_touch, LV_EVENT_SIZE_CHANGED, h);
-    tn_bind(tn, tn_str(node, "bind", ""), root, hue_apply, h);
+    if (!tn_bind(tn, h->key, root, hue_apply, h)) { lv_obj_delete(root); return NULL; }
     hue_paint(h);
     return root;
 }
