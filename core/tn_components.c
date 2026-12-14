@@ -2045,6 +2045,8 @@ typedef struct {
     int precision;
     char action[48];
     char key[64];
+    const char *power_key;       /* mask the level while off, keeping the last reading */
+    bool preview;
     bool held; /* a finger is on it: the host's values wait */
     void *owner; /* the switch a light's bar belongs to: its words say the level too */
     void *runs;  /* a bar that goes on by itself (runs_t), or NULL */
@@ -2083,6 +2085,12 @@ static void thumb_reach(lv_event_t *e)
 }
 
 
+/* Overflow alone still clips children at the parent's extended draw area. */
+static void extra_reach(lv_event_t *e)
+{
+    lv_event_set_ext_draw_size(e, (int32_t)(intptr_t)lv_event_get_user_data(e));
+}
+
 static void slider_paint(slider_t *s)
 {
     if (s->owner) toggle_paint(s->owner);
@@ -2094,12 +2102,13 @@ static void slider_paint(slider_t *s)
     thumb_place(s);
 }
 
-static void slider_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+static void slider_read(slider_t *s, const cJSON *value, bool first)
 {
-    (void)tn; (void)first;
-    slider_t *s = b->state;
-    if (s->held || !cJSON_IsNumber(value)) return;
-    s->value = value->valuedouble;
+    tn_t *tn = s->tn;
+    if (s->held) return;
+    if (s->power_key && (!truthy(tn_value(tn, s->power_key)) || !cJSON_IsNumber(value))) s->value = s->min;
+    else if (cJSON_IsNumber(value)) s->value = value->valuedouble;
+    else return;
     slider_paint(s);
     if (tn->theme.motion && !first) {
         /* A value that arrives is eased to, so a stream of them reads as movement. */
@@ -2109,10 +2118,43 @@ static void slider_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool fir
     }
 }
 
+static void slider_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+{
+    (void)tn;
+    slider_read(b->state, value, first);
+}
+
+static void slider_power(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+{
+    (void)value;
+    slider_t *s = *(slider_t **)b->state;
+    if (!first) slider_read(s, tn_value(tn, s->key), false);
+}
+
+/* A preview goes straight to the numeric text reading the same key. It
+ * must not change saved data, move a page bound to that key or run actions. */
+static void slider_preview(slider_t *s, const cJSON *value)
+{
+    for (int i = 0; i < s->tn->binding_count; i++) {
+        tn_binding_t *b = &s->tn->bindings[i];
+        if (b->apply == label_fmt_apply && strcmp(b->key, s->key) == 0)
+            label_fmt_apply(s->tn, b, value, true);   /* no count-up during a drag */
+    }
+}
+
 static void slider_touch(lv_event_t *e)
 {
     slider_t *s = lv_event_get_user_data(e);
     lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESS_LOST) {
+        const cJSON *value = tn_value(s->tn, s->key);
+        s->held = false;
+        s->value = s->min;
+        if (cJSON_IsNumber(value) || s->power_key) slider_read(s, value, true);
+        else slider_paint(s);
+        if (s->preview) slider_preview(s, value);
+        return;
+    }
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
     lv_point_t p;
@@ -2137,7 +2179,11 @@ static void slider_touch(lv_event_t *e)
     s->held = code != LV_EVENT_RELEASED;
     /* A glass of paper prints once, where the finger lifts; a lit one follows it. */
     if (code == LV_EVENT_RELEASED || s->tn->theme.motion) {
-        s->value = v;
+        if (s->preview && (s->value != v || code != LV_EVENT_PRESSING)) {
+            const cJSON sample = {.type = cJSON_Number, .valuedouble = v};
+            slider_preview(s, &sample);
+        }
+        s->value = !s->held && s->power_key && !truthy(tn_value(s->tn, s->power_key)) ? s->min : v;
         slider_paint(s);
     }
     if (code == LV_EVENT_RELEASED) {
@@ -4815,7 +4861,7 @@ static void tint(tn_t *tn, lv_obj_t *o, const cJSON *node, const char *key, tint
  *   "since"    a key: when "bind" was read, as unix seconds or an ISO 8601 time
  *   "running"  a key: it goes on only while this is on (or "playing")
  */
-typedef struct { slider_t *s; lv_timer_t *tick; char of[64], since[64], running[64]; } runs_t;
+typedef struct { slider_t *s; lv_timer_t *tick; lv_obj_t *times; char of[64], since[64], running[64]; } runs_t;
 typedef struct { runs_t *r; } runs_ref_t;
 
 /* Days from 1970-01-01 to a date of the common calendar. */
@@ -4842,6 +4888,13 @@ static double when_of(const cJSON *v)
     return t;
 }
 
+static void playback_time(char *out, size_t len, double seconds)
+{
+    const int t = (int)fmin(INT32_MAX, fmax(0, seconds));
+    if (t >= 3600) snprintf(out, len, "%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+    else snprintf(out, len, "%d:%02d", t / 60, t % 60);
+}
+
 static void runs_update(runs_t *r)
 {
     slider_t *s = r->s;
@@ -4858,6 +4911,17 @@ static void runs_update(runs_t *r)
     if (on && since > 0 && now > 1600000000 && now > since) value += now - since;
     s->value = value < 0 ? 0 : value > s->max ? s->max : value;
     slider_paint(s);
+    if (r->times) {
+        char label[40] = "";
+        if (cJSON_IsNumber(at) && at->valuedouble >= 0 && cJSON_IsNumber(of) && of->valuedouble > 0) {
+            char elapsed[16], total[16];
+            playback_time(elapsed, sizeof elapsed, s->value);
+            playback_time(total, sizeof total, s->max);
+            snprintf(label, sizeof label, "%s / %s", elapsed, total);
+        }
+        const char *shown = lv_label_get_text(r->times);
+        if (!shown || strcmp(shown, label) != 0) lv_label_set_text(r->times, label);
+    }
 }
 
 static void runs_tick(lv_timer_t *t) { runs_update(lv_timer_get_user_data(t)); }
@@ -4939,13 +5003,34 @@ static lv_obj_t *build_bar(tn_t *tn, lv_obj_t *parent, const cJSON *node)
     const char *of = tn_str(node, "of", NULL);
     runs_t *r = of ? calloc(1, sizeof *r) : NULL;
     if (!r) {
-        tn_bind(tn, tn_str(node, "bind", ""), bar, slider_apply, s);
+        s->power_key = tn_str(node, "power_key", NULL);
+        s->preview = s->key[0] && tn->theme.motion && tn_flag(node, "preview", false);
+        if (!tn_bind(tn, s->key, bar, slider_apply, s)) { lv_obj_delete(bar); return NULL; }
+        if (s->preview || s->power_key) lv_obj_add_event_cb(bar, slider_touch, LV_EVENT_PRESS_LOST, s);
+        if (s->power_key) {
+            slider_t **ref = malloc(sizeof *ref);
+            if (ref) {
+                *ref = s;
+                tn_bind(tn, s->power_key, bar, slider_power, ref);
+            }
+        }
         return bar;
     }
     /* It goes on by itself. Each binding frees its own state when the bar goes:
      * the bar's, this, and one small pointer for each further key. */
     r->s = s;
     s->runs = r;
+    if (tn_flag(node, "times", false)) {
+        lv_obj_add_flag(bar, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        r->times = lv_label_create(bar);
+        lv_obj_set_style_text_font(r->times, tn_font(tn, TN_TYPE_CAPTION), 0);
+        lv_obj_set_style_text_color(r->times, tn->theme.text, 0);
+        lv_obj_set_y(r->times, lv_pct(100));
+        lv_obj_set_style_translate_y(r->times, tn_px(tn, 8), 0);
+        const int32_t reach = tn_px(tn, 8) + lv_font_get_line_height(tn_font(tn, TN_TYPE_CAPTION));
+        lv_obj_add_event_cb(bar, extra_reach, LV_EVENT_REFR_EXT_DRAW_SIZE, (void *)(intptr_t)reach);
+        lv_obj_refresh_ext_draw_size(bar);
+    }
     snprintf(r->of, sizeof r->of, "%s", of);
     snprintf(r->since, sizeof r->since, "%s", tn_str(node, "since", ""));
     snprintf(r->running, sizeof r->running, "%s", tn_str(node, "running", ""));
@@ -4953,8 +5038,8 @@ static lv_obj_t *build_bar(tn_t *tn, lv_obj_t *parent, const cJSON *node)
         r->tick = lv_timer_create(runs_tick, 1000, r);
         if (r->tick) lv_obj_add_event_cb(bar, runs_tick_gone, LV_EVENT_DELETE, r->tick);
     }
-    tn_bind(tn, tn_str(node, "bind", ""), bar, runs_bar_apply, s);
-    tn_bind(tn, r->of, bar, runs_apply, r);
+    if (!tn_bind(tn, s->key, bar, runs_bar_apply, s)) { lv_obj_delete(bar); free(r); return NULL; }
+    if (!tn_bind(tn, r->of, bar, runs_apply, r)) { lv_obj_delete(bar); return NULL; }
     runs_follow(tn, bar, r, r->since);
     runs_follow(tn, bar, r, r->running);
     return bar;
