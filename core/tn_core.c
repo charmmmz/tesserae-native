@@ -102,6 +102,9 @@ static const lv_font_t *font_get(tn_t *tn, int face, int32_t px)
     for (int i = 0; i < tn->spare_font_count; i++) {
         if (tn->spare_fonts[i].face != face || tn->spare_fonts[i].px != px) continue;
         lv_font_t *kept = tn->spare_fonts[i].font;
+        /* The fallback is a separate face, possibly still due to be freed.
+         * Let the new scene claim it through font_get too. */
+        kept->fallback = NULL;
         tn->spare_fonts[i] = tn->spare_fonts[--tn->spare_font_count];
         tn->fonts[tn->font_count].face = face;
         tn->fonts[tn->font_count].px = px;
