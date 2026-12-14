@@ -8753,11 +8753,30 @@ static void lively_step(void *var, int32_t v)   /* v: thousandths of the period 
     }
 }
 
-static void lively_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+/* The on/off binding and the speed change independently. Keep the angle
+ * and any outstanding delay when the period changes during a turn. */
+static void lively_update(tn_t *tn, lively_t *m)
 {
-    (void)first;
-    lively_t *m = b->state;
-    const bool run = tn->theme.motion && (b->key[0] == 0 || value_is(m->spec, value));
+    const char *gate = tn_str(m->spec, "bind", "");
+    const bool run = tn->theme.motion && (!gate[0] || value_is(m->spec, tn_value(tn, gate)));
+    int32_t period = m->period;
+    const char *speed = m->kind == LIVELY_SPIN ? tn_str(m->spec, "speed_key", NULL) : NULL;
+    if (speed && run) {
+        const cJSON *v = tn_value(tn, speed);
+        if (cJSON_IsNumber(v)) {
+            const double end = tn_num(m->spec, "period_at_100", period);
+            const double fraction = LV_CLAMP(0., v->valuedouble / 100., 1.);
+            period = (int32_t)fmin(INT32_MAX, fmax(100, period + fraction * (end - period)));
+        }
+        if (m->running) {
+            lv_anim_t *a = lv_anim_get(m, lively_step);
+            if (a && a->duration > 0 && a->duration != period) {
+                if (a->act_time > 0)
+                    a->act_time = (int32_t)((int64_t)LV_MIN(a->act_time, a->duration) * period / a->duration);
+                lv_anim_set_duration(a, (uint32_t)period);
+            }
+        }
+    }
     if (run == m->running) return;
     m->running = run;
     lv_anim_delete(m, lively_step);
@@ -8767,11 +8786,23 @@ static void lively_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool fir
     lv_anim_set_var(&a, m);
     lv_anim_set_exec_cb(&a, lively_step);
     lv_anim_set_values(&a, 0, 1000);
-    lv_anim_set_duration(&a, (uint32_t)m->period);
+    lv_anim_set_duration(&a, (uint32_t)period);
     lv_anim_set_delay(&a, (uint32_t)m->delay);
     lv_anim_set_path_cb(&a, lv_anim_path_linear);
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
     lv_anim_start(&a);
+}
+
+static void lively_apply(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+{
+    (void)value; (void)first;
+    lively_update(tn, b->state);
+}
+
+static void lively_speed(tn_t *tn, tn_binding_t *b, const cJSON *value, bool first)
+{
+    (void)value;
+    if (!first) lively_update(tn, *(lively_t **)b->state);
 }
 
 static void lively(tn_t *tn, lv_obj_t *o, const cJSON *node)
@@ -8792,14 +8823,22 @@ static void lively(tn_t *tn, lv_obj_t *o, const cJSON *node)
     m->obj = o;
     m->spec = spec;
     m->kind = kind;
-    m->period = (int32_t)tn_num(spec, "period", KINDS[kind].period);
-    if (m->period < 100) m->period = 100;
+    m->period = (int32_t)fmin(INT32_MAX, fmax(100, tn_num(spec, "period", KINDS[kind].period)));
     m->delay = (int32_t)tn_num(spec, "delay", 0);
     m->reach = tn_px(tn, kind == LIVELY_BOUNCE ? 10 : 4);
     /* It turns and swells about its middle. */
     lv_obj_set_style_transform_pivot_x(o, lv_pct(50), 0);
     lv_obj_set_style_transform_pivot_y(o, lv_pct(50), 0);
-    tn_bind(tn, tn_str(spec, "bind", ""), o, lively_apply, m);   /* the binding owns m, and ends its animation */
+    /* Only the first binding owns m and ends its animation. */
+    if (!tn_bind(tn, tn_str(spec, "bind", ""), o, lively_apply, m)) return;
+    const char *speed = kind == LIVELY_SPIN ? tn_str(spec, "speed_key", NULL) : NULL;
+    if (speed) {
+        lively_t **ref = malloc(sizeof *ref);
+        if (ref) {
+            *ref = m;
+            tn_bind(tn, speed, o, lively_speed, ref);
+        }
+    }
 }
 
 /* ---- entry: a field, and the keys that fill it ----------------------------------
