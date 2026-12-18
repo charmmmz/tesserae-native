@@ -27,6 +27,8 @@
 
 ### Fixed
 
+- Reloading a scene with `"icons": "regular"` could crash the display when it next drew an icon missing from the regular font. The bold fallback now stays available across reloads.
+
 - A page is scaled to the glass by its exact share, not by a whole percent. A page is laid out for 480 pixels on the glass's short side and each size was scaled by a percent rounded to a whole one: on the reTerminal D1001 (800 pixels, 166.67 percent) that was 167, so the page reached past the glass by a few pixels, and a picture sized for its place came to a width the ESP32-P4's JPEG decoder cannot take (it needs a multiple of 8) and was decoded the slow way, 468 ms for a picture opened to the whole glass. Now sizes are scaled in ten-thousandths. A glass whose short side is 480, or a whole multiple of a percent of it, is unchanged.
 
 - A picture that takes another's place on a lit glass fades in over the one it replaces. It used to fade in over nothing: the old picture went at once and the place showed what lay behind it for a moment, a blink each time a still was asked for again (a camera's still on a timer, a widget drawn as a picture) and each time a cover changed. Seen on the reTerminal D1001. The old picture's pixels are now kept until the fade is over, about half a second; a host that hands over large pictures often holds a little more memory for that time. When none can be kept, the new picture shows at once with no fade.
