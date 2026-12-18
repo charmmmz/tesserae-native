@@ -7773,6 +7773,14 @@ static lv_obj_t *build_hue(tn_t *tn, lv_obj_t *parent, const cJSON *node)
         lv_obj_refresh_ext_draw_size(root);
         lv_obj_add_event_cb(root, wheel_hit, LV_EVENT_HIT_TEST, NULL);
         lv_obj_add_event_cb(root, hue_touch, LV_EVENT_PRESS_LOST, h);
+        /* On paper the disc's pale patches open onto the page, so it gets an
+         * edge there, as the strip does. */
+        if (t->ink) {
+            lv_obj_set_style_radius(root, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(root, tn_px(tn, 2), 0);
+            lv_obj_set_style_border_color(root, t->text, 0);
+            lv_obj_set_style_border_post(root, true, 0);
+        }
     } else {
         lv_obj_set_ext_click_area(root, tn_px(tn, 10));
 

@@ -114,7 +114,8 @@ to 100 at the rim. A press in a transparent corner leaves the wheel alone. A dra
 saturation at 100. Lifting sends one pair of integers. Brightness stays on its own control.
 
 The disc fits the shorter side of its box. Leave room around it for the knob, whose diameter is
-`size` plus 12 design pixels. Each wheel keeps up to 144 KiB of pixel data while its page is built.
+`size` plus 12 design pixels. Each wheel keeps up to 144 KiB of pixel data while its page is built. On paper the
+wheel is drawn with an edge, but its hues are greys there: use `segments` to choose a colour on paper.
 A smaller texture is tried when memory is short. Use the hue strip on memory-constrained boards.
 
 #### Level and speed
